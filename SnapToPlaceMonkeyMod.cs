@@ -25,6 +25,10 @@ public class SnapToPlaceMonkeyMod : BloonsTD6Mod
 {
     private SnapRequest? _pendingSnap;
     private CopiedTowerTemplate? _copiedTemplate;
+    private bool _wasInPlacementWithCopy;
+    private float _copyGraceUntil;
+
+    private readonly List<AwaitingSpawnEntry> _awaitingSpawns = new();
     private readonly List<PendingUpgradeJob> _pendingUpgrades = new();
 
     private static bool IsShiftHeld =>
@@ -45,8 +49,18 @@ public class SnapToPlaceMonkeyMod : BloonsTD6Mod
         {
             _pendingSnap = null;
             _copiedTemplate = null;
+            _wasInPlacementWithCopy = false;
+            _awaitingSpawns.Clear();
             _pendingUpgrades.Clear();
             return;
+        }
+
+        // Expire old awaiting-spawn entries
+        float now = Time.unscaledTime;
+        for (int i = _awaitingSpawns.Count - 1; i >= 0; i--)
+        {
+            if (now > _awaitingSpawns[i].ExpiresAt)
+                _awaitingSpawns.RemoveAt(i);
         }
 
         ProcessPendingUpgrades(game);
@@ -68,22 +82,57 @@ public class SnapToPlaceMonkeyMod : BloonsTD6Mod
             return;
         }
 
-        // Cancel copied template if player presses Escape or right-click or leaves placement mode
+        // Manage copied-tower lifecycle cleanly without wiping before Co-op/Sim spawns the tower
         if (_copiedTemplate != null)
         {
             if (Input.GetKeyDown(KeyCode.Escape) || Input.GetMouseButtonDown(1))
             {
                 _copiedTemplate = null;
+                _wasInPlacementWithCopy = false;
             }
-            else if (!input.IsInPlacementMode && _pendingUpgrades.Count == 0 && !IsShiftHeld)
+            else if (input.IsInPlacementMode)
             {
-                _copiedTemplate = null;
+                if (input.placementModel != null &&
+                    !string.Equals(input.placementModel.baseId, _copiedTemplate.BaseId, StringComparison.Ordinal))
+                {
+                    // Player picked a different tower from the shop
+                    _copiedTemplate = null;
+                    _wasInPlacementWithCopy = false;
+                }
+                else
+                {
+                    _wasInPlacementWithCopy = true;
+                    _copyGraceUntil = Time.unscaledTime + 3.0f;
+                }
             }
-            else if (input.IsInPlacementMode && input.placementModel != null &&
-                     input.placementModel.baseId != _copiedTemplate.BaseId)
+            else
             {
-                // Player switched to a different tower from the shop
-                _copiedTemplate = null;
+                // Just exited placement mode (likely clicked to place!) -> push an awaiting spawn entry
+                // so OnTowerCreated applies the upgrades even if Co-op lockstep delays the spawn!
+                if (_wasInPlacementWithCopy)
+                {
+                    _wasInPlacementWithCopy = false;
+                    _awaitingSpawns.Add(new AwaitingSpawnEntry(
+                        _copiedTemplate.BaseId,
+                        (int[])_copiedTemplate.Tiers.Clone(),
+                        Time.unscaledTime + 4.0f
+                    ));
+
+                    // If Shift is NOT held, clear active template after this placement;
+                    // the awaiting-spawn entry will still upgrade the tower we just placed!
+                    if (!IsShiftHeld)
+                    {
+                        _copiedTemplate = null;
+                    }
+                    else
+                    {
+                        TryReprimeCopiedTower(game, input);
+                    }
+                }
+                else if (Time.unscaledTime > _copyGraceUntil)
+                {
+                    _copiedTemplate = null;
+                }
             }
         }
 
@@ -103,7 +152,7 @@ public class SnapToPlaceMonkeyMod : BloonsTD6Mod
 
         Vector2 cursor = input.GetCursorPosition();
 
-        // 3. Cancel active search on mouse click or Escape or mouse movement
+        // 3. Cancel active search on mouse click, Escape, or mouse movement
         if (_pendingSnap != null)
         {
             if (Input.GetMouseButtonDown(0) || Input.GetMouseButtonDown(1) || Input.GetKeyDown(KeyCode.Escape))
@@ -145,7 +194,7 @@ public class SnapToPlaceMonkeyMod : BloonsTD6Mod
 
     public override void OnTowerCreated(Tower tower, Entity target, Model modelToUse)
     {
-        if (_copiedTemplate == null || tower == null || tower.towerModel == null)
+        if (tower == null || tower.towerModel == null)
             return;
 
         var game = InGame.instance;
@@ -153,36 +202,47 @@ public class SnapToPlaceMonkeyMod : BloonsTD6Mod
         if (game == null || input == null || game.bridge == null)
             return;
 
-        // Only apply upgrades to towers created by the local player matching our copied template
-        if (tower.owner != input.InputId)
+        int localInputId = input.InputId;
+        // In singleplayer inputId can be 0 or -1; in Co-op both owner and inputId are 1..4
+        if (localInputId > 0 && tower.owner != localInputId)
             return;
 
-        if (!string.Equals(tower.towerModel.baseId, _copiedTemplate.BaseId, StringComparison.Ordinal))
-            return;
+        string baseId = tower.towerModel.baseId;
+        int[]? targetTiers = null;
 
-        // Queue upgrades for this newly placed tower
-        _pendingUpgrades.Add(new PendingUpgradeJob(
-            tower.Id,
-            input.InputId,
-            (int[])_copiedTemplate.Tiers.Clone()
-        ));
-
-        // If Shift is NOT held (normal click placement), clear template after placing one
-        // If Shift IS held, keep template active so the player can keep placing upgraded copies!
-        if (!IsShiftHeld)
+        // 1. First match against explicitly queued awaiting spawns (from click or Shift+Tab)
+        for (int i = 0; i < _awaitingSpawns.Count; i++)
         {
-            _copiedTemplate = null;
+            if (string.Equals(_awaitingSpawns[i].BaseId, baseId, StringComparison.Ordinal))
+            {
+                targetTiers = _awaitingSpawns[i].Tiers;
+                _awaitingSpawns.RemoveAt(i);
+                break;
+            }
         }
-        else
+
+        // 2. Fallback: match active copied template directly if still in placement mode
+        if (targetTiers == null && _copiedTemplate != null &&
+            string.Equals(_copiedTemplate.BaseId, baseId, StringComparison.Ordinal))
         {
-            // Re-prime the tower if the player can still afford another upgraded copy
-            TryReprimeCopiedTower(game, input);
+            targetTiers = (int[])_copiedTemplate.Tiers.Clone();
+        }
+
+        if (targetTiers == null)
+            return;
+
+        if (targetTiers[0] + targetTiers[1] + targetTiers[2] > 0)
+        {
+            _pendingUpgrades.Add(new PendingUpgradeJob(
+                tower.Id,
+                localInputId,
+                targetTiers
+            ));
         }
     }
 
     private void OnSnapComplete(SnapRequest request, Vector2 targetScreenPos, Vector2 targetWorldPos)
     {
-        // Always warp cursor to the snapped position
         Mouse.current?.WarpCursorPosition(targetScreenPos);
 
         if (!request.AutoPlace)
@@ -193,16 +253,17 @@ public class SnapToPlaceMonkeyMod : BloonsTD6Mod
         var bridge = game.bridge;
         if (bridge == null) return;
 
-        // Handle normal towers via CreateTowerAt so placement is deterministic and keeps placement mode clean
         if (!request.IsPower && request.TowerModel != null && !input.inInstaMode)
         {
             var model = request.TowerModel;
             int inputId = input.InputId;
 
-            // Verify cash before placing (if copying upgraded tower, require full upgraded cost)
+            bool isCopied = _copiedTemplate != null &&
+                            string.Equals(_copiedTemplate.BaseId, model.baseId, StringComparison.Ordinal);
+
             double cash = bridge.GetCash(inputId);
-            float requiredCost = _copiedTemplate != null && _copiedTemplate.BaseId == model.baseId
-                ? _copiedTemplate.EstimatedTotalCost
+            float requiredCost = isCopied
+                ? _copiedTemplate!.EstimatedTotalCost
                 : GetBaseTowerCost(bridge, model, inputId);
 
             if (cash < requiredCost)
@@ -210,6 +271,7 @@ public class SnapToPlaceMonkeyMod : BloonsTD6Mod
                 input.SetHelperMessage($"Not enough cash (${requiredCost:N0} needed)", 1.5f);
                 input.ExitPlacementMode();
                 _copiedTemplate = null;
+                _wasInPlacementWithCopy = false;
                 return;
             }
 
@@ -218,7 +280,18 @@ public class SnapToPlaceMonkeyMod : BloonsTD6Mod
                 input.SetHelperMessage("Tower limit reached", 1.5f);
                 input.ExitPlacementMode();
                 _copiedTemplate = null;
+                _wasInPlacementWithCopy = false;
                 return;
+            }
+
+            // Queue upgrade job BEFORE CreateTowerAt so OnTowerCreated is guaranteed to match it!
+            if (isCopied)
+            {
+                _awaitingSpawns.Add(new AwaitingSpawnEntry(
+                    _copiedTemplate!.BaseId,
+                    (int[])_copiedTemplate.Tiers.Clone(),
+                    Time.unscaledTime + 4.0f
+                ));
             }
 
             bridge.CreateTowerAt(
@@ -236,22 +309,21 @@ public class SnapToPlaceMonkeyMod : BloonsTD6Mod
                 -1
             );
 
-            // Keep the tower selected in placement mode if the player can afford another one!
+            // Keep the tower selected in placement mode if the player can afford another one
             double remainingCash = cash - requiredCost;
-            float nextCost = _copiedTemplate != null && _copiedTemplate.BaseId == model.baseId
-                ? _copiedTemplate.EstimatedTotalCost
+            float nextCost = isCopied
+                ? _copiedTemplate!.EstimatedTotalCost
                 : bridge.GetTowerCost(model, inputId);
 
             if (remainingCash < nextCost || bridge.GetTowerInventoryRemaining(model, inputId) == 1)
             {
                 input.ExitPlacementMode();
                 _copiedTemplate = null;
+                _wasInPlacementWithCopy = false;
             }
-            // Otherwise stay right in placement mode so the next Shift+Tab places immediately!
         }
         else
         {
-            // Fallback for powers / insta-monkeys
             input.cursorPositionWorld = targetWorldPos;
             input.TryPlace();
         }
@@ -299,8 +371,9 @@ public class SnapToPlaceMonkeyMod : BloonsTD6Mod
         }
 
         _copiedTemplate = new CopiedTowerTemplate(def.baseId, baseModel, tiers, totalCost);
+        _wasInPlacementWithCopy = false;
+        _copyGraceUntil = Time.unscaledTime + 3.0f;
 
-        // Deselect current tower and enter placement mode for the copied tower
         input.CancelSelection();
         EnterPlacementForTower(input, baseModel);
 
@@ -317,16 +390,16 @@ public class SnapToPlaceMonkeyMod : BloonsTD6Mod
 
         int inputId = input.InputId;
         double cash = game.bridge.GetCash(inputId);
-        // Subtract pending upgrade costs for the tower that was just placed
-        float pendingCost = _copiedTemplate.EstimatedTotalCost - GetBaseTowerCost(game.bridge, _copiedTemplate.BaseModel, inputId);
+        float pendingUpgradeCost = _copiedTemplate.EstimatedTotalCost - GetBaseTowerCost(game.bridge, _copiedTemplate.BaseModel, inputId);
 
-        if (cash - pendingCost >= _copiedTemplate.EstimatedTotalCost &&
+        if (cash - pendingUpgradeCost >= _copiedTemplate.EstimatedTotalCost &&
             game.bridge.GetTowerInventoryRemaining(_copiedTemplate.BaseModel, inputId) != 0)
         {
             if (!input.IsInPlacementMode)
             {
                 EnterPlacementForTower(input, _copiedTemplate.BaseModel);
             }
+            _copyGraceUntil = Time.unscaledTime + 3.0f;
         }
         else
         {
@@ -345,8 +418,7 @@ public class SnapToPlaceMonkeyMod : BloonsTD6Mod
             var job = _pendingUpgrades[i];
             job.FramesAlive++;
 
-            // Give up after 60 frames if something went wrong
-            if (job.FramesAlive > 60)
+            if (job.FramesAlive > 180)
             {
                 _pendingUpgrades.RemoveAt(i);
                 continue;
@@ -354,45 +426,64 @@ public class SnapToPlaceMonkeyMod : BloonsTD6Mod
 
             var tts = bridge.GetTower(job.TowerId, true, false);
             if (tts == null || tts.Def == null)
-                continue; // Wait a frame for simulation to finish registering the tower
+                continue;
 
-            bool upgradedAnyThisFrame = false;
-            bool allDone = true;
-
-            for (int path = 0; path < 3; path++)
+            int[] currentTiers = new int[3];
+            if (tts.Def.tiers != null)
             {
-                int currentTier = tts.Def.tiers != null && path < tts.Def.tiers.Length ? tts.Def.tiers[path] : 0;
-                int targetTier = job.TargetTiers[path];
+                for (int p = 0; p < Math.Min(3, tts.Def.tiers.Length); p++)
+                    currentTiers[p] = tts.Def.tiers[p];
+            }
 
-                if (currentTier < targetTier)
+            // Check if all desired tiers are reached
+            bool allDone =
+                currentTiers[0] >= job.TargetTiers[0] &&
+                currentTiers[1] >= job.TargetTiers[1] &&
+                currentTiers[2] >= job.TargetTiers[2];
+
+            if (allDone)
+            {
+                _pendingUpgrades.RemoveAt(i);
+                continue;
+            }
+
+            // Wait for our previous UpgradeTower command to take effect (or timeout after 12 frames)
+            if (job.WaitingForPath >= 0)
+            {
+                if (currentTiers[job.WaitingForPath] > job.WaitingFromTier)
                 {
-                    allDone = false;
-                    float upgradeCost = bridge.GetUpgradeCost(job.TowerId, path, currentTier + 1, -1f, false);
-                    if (bridge.GetCash(job.InputId) >= upgradeCost)
-                    {
-                        bridge.UpgradeTower(job.InputId, job.TowerId, path, 0, null);
-                        upgradedAnyThisFrame = true;
-                        break; // Apply one upgrade per frame for smooth Co-op sync
-                    }
-                    else
-                    {
-                        // Can't afford remaining upgrades, stop job cleanly
-                        allDone = true;
-                        break;
-                    }
+                    job.WaitingForPath = -1;
+                    job.WaitFrames = 0;
+                }
+                else
+                {
+                    job.WaitFrames++;
+                    if (job.WaitFrames < 12)
+                        continue;
+
+                    // Upgrade didn't apply (out of cash or locked path) -> stop cleanly
+                    _pendingUpgrades.RemoveAt(i);
+                    continue;
                 }
             }
 
-            if (allDone && !upgradedAnyThisFrame)
+            // Send the next single upgrade step via bridge.UpgradeTower (handles cash & Co-op sync natively)
+            for (int path = 0; path < 3; path++)
             {
-                _pendingUpgrades.RemoveAt(i);
+                if (currentTiers[path] < job.TargetTiers[path])
+                {
+                    job.WaitingForPath = path;
+                    job.WaitingFromTier = currentTiers[path];
+                    job.WaitFrames = 0;
+                    bridge.UpgradeTower(job.InputId, job.TowerId, path, 0, null);
+                    break;
+                }
             }
         }
     }
 
     private static void EnterPlacementForTower(InputManager input, TowerModel baseModel)
     {
-        // Prefer priming via the real ShopMenu button so UI highlights and multi-placement behave natively
         try
         {
             var shop = UnityEngine.Object.FindObjectOfType<ShopMenu>();
@@ -458,7 +549,6 @@ public class SnapToPlaceMonkeyMod : BloonsTD6Mod
                             var upgModel = gameModel.GetUpgrade(upgPath.upgrade);
                             if (upgModel != null)
                             {
-                                // Round to nearest 5 like BTD6 difficulty pricing
                                 float scaled = (float)(Math.Round((upgModel.cost * difficultyScale) / 5.0) * 5.0);
                                 upgradeTotal += scaled;
                             }
@@ -524,12 +614,29 @@ public class SnapToPlaceMonkeyMod : BloonsTD6Mod
         }
     }
 
+    private sealed class AwaitingSpawnEntry
+    {
+        public string BaseId { get; }
+        public int[] Tiers { get; }
+        public float ExpiresAt { get; }
+
+        public AwaitingSpawnEntry(string baseId, int[] tiers, float expiresAt)
+        {
+            BaseId = baseId;
+            Tiers = tiers;
+            ExpiresAt = expiresAt;
+        }
+    }
+
     private sealed class PendingUpgradeJob
     {
         public ObjectId TowerId { get; }
         public int InputId { get; }
         public int[] TargetTiers { get; }
         public int FramesAlive { get; set; }
+        public int WaitingForPath { get; set; } = -1;
+        public int WaitingFromTier { get; set; }
+        public int WaitFrames { get; set; }
 
         public PendingUpgradeJob(ObjectId towerId, int inputId, int[] targetTiers)
         {
@@ -655,7 +762,7 @@ public class SnapToPlaceMonkeyMod : BloonsTD6Mod
             while (_iterator.MoveNext())
             {
                 if (Stopwatch.GetTimestamp() - startTicks >= budgetTicks)
-                    return false; // Continue next frame
+                    return false;
             }
 
             if (!_search.Target.HasValue)
