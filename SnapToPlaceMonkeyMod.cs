@@ -203,8 +203,8 @@ public class SnapToPlaceMonkeyMod : BloonsTD6Mod
             return;
 
         int localInputId = input.InputId;
-        // In singleplayer inputId can be 0 or -1; in Co-op both owner and inputId are 1..4
-        if (localInputId > 0 && tower.owner != localInputId)
+        // Handle both 0-based and 1-based tower.owner conventions across Singleplayer and Co-op
+        if (localInputId > 0 && tower.owner != localInputId && tower.owner != localInputId - 1)
             return;
 
         string baseId = tower.towerModel.baseId;
@@ -233,6 +233,7 @@ public class SnapToPlaceMonkeyMod : BloonsTD6Mod
 
         if (targetTiers[0] + targetTiers[1] + targetTiers[2] > 0)
         {
+            MelonLogger.Msg($"[SnapToPlace] Auto-upgrading newly placed {baseId} (Id={tower.Id}) to {targetTiers[0]}-{targetTiers[1]}-{targetTiers[2]}");
             _pendingUpgrades.Add(new PendingUpgradeJob(
                 tower.Id,
                 localInputId,
@@ -332,6 +333,15 @@ public class SnapToPlaceMonkeyMod : BloonsTD6Mod
     private void TryCopySelectedTower(InGame game, InputManager input)
     {
         var selected = input.SelectedTower;
+        if (selected == null)
+        {
+            try
+            {
+                var menu = UnityEngine.Object.FindObjectOfType<Il2CppAssets.Scripts.Unity.UI_New.InGame.TowerSelectionMenu.TowerSelectionMenu>();
+                selected = menu?.GetSelectedTower();
+            }
+            catch { }
+        }
         if (selected == null || selected.Def == null || game.bridge == null)
             return;
 
@@ -424,7 +434,8 @@ public class SnapToPlaceMonkeyMod : BloonsTD6Mod
                 continue;
             }
 
-            var tts = bridge.GetTower(job.TowerId, true, false);
+            // IMPORTANT: dontCreateNewTTS MUST be false so a freshly created tower returns its TTS wrapper!
+            var tts = bridge.GetTower(job.TowerId, false, false);
             if (tts == null || tts.Def == null)
                 continue;
 
@@ -447,7 +458,7 @@ public class SnapToPlaceMonkeyMod : BloonsTD6Mod
                 continue;
             }
 
-            // Wait for our previous UpgradeTower command to take effect (or timeout after 12 frames)
+            // Wait for our previous UpgradeTower command to take effect (up to 45 frames for Co-op lockstep)
             if (job.WaitingForPath >= 0)
             {
                 if (currentTiers[job.WaitingForPath] > job.WaitingFromTier)
@@ -458,7 +469,7 @@ public class SnapToPlaceMonkeyMod : BloonsTD6Mod
                 else
                 {
                     job.WaitFrames++;
-                    if (job.WaitFrames < 12)
+                    if (job.WaitFrames < 45)
                         continue;
 
                     // Upgrade didn't apply (out of cash or locked path) -> stop cleanly

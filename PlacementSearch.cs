@@ -1,8 +1,13 @@
 namespace SnapToPlaceMonkey;
 
 /// <summary>
-/// Expanding-ring spatial search that finds the closest valid placement pixel around (x0, y0)
-/// within the map screen bounds. Yields periodically so searches never freeze the game.
+/// Multi-scale expanding-ring spatial search that finds the exact closest valid placement pixel
+/// around (x0, y0) within the map screen bounds:
+/// - Radius  1..28 px: 1px step (every single pixel checked — never misses tiny 1-2px Banana Farm spots!)
+/// - Radius 29..72 px: 2px step
+/// - Radius 73..160 px: 4px step
+/// - Radius 161+ px: 8px step
+/// Followed by 1px exact refinement around the best hit.
 /// </summary>
 internal sealed class PlacementSearch
 {
@@ -14,8 +19,8 @@ internal sealed class PlacementSearch
     private readonly int _top;
     private readonly Func<int, int, bool> _valid;
 
-    private readonly List<(int X, int Y, int Step)> _hits = new();
     private long _bestDistSq = long.MaxValue;
+    private int _bestHitStep = 1;
 
     public (int X, int Y)? Target { get; private set; }
 
@@ -47,20 +52,16 @@ internal sealed class PlacementSearch
             return false;
 
         _bestDistSq = distSq;
+        _bestHitStep = step;
         Target = (x, y);
-        _hits.Add((x, y, step));
         return true;
     }
 
-    /// <summary>
-    /// Runs a coarse expanding-square search (step = 8px), then optionally refines around
-    /// the best hit down to 1px accuracy. Yields a probe counter so callers can budget per-frame time.
-    /// </summary>
     public IEnumerable<int> Run(bool exact)
     {
         int probes = 0;
 
-        // 1. Check origin first
+        // 1. Check exact cursor pixel first
         if (Probe(0, 0, 1))
         {
             yield return ++probes;
@@ -73,51 +74,55 @@ internal sealed class PlacementSearch
             Math.Max(Math.Abs(_y0 - _bottom), Math.Abs(_top - _y0))
         );
 
-        const int coarseStep = 8;
-        int maxCoarseRadius = maxRadius;
+        int searchLimit = maxRadius;
+        int r = 1;
 
-        // 2. Expanding coarse rings
-        for (int r = coarseStep; r <= maxCoarseRadius; r += coarseStep)
+        // 2. Multi-scale expanding square rings:
+        //    1px near cursor (never misses tight 1x1 farm pockets!), then 2px -> 4px -> 8px further out
+        while (r <= searchLimit)
         {
-            if (Target.HasValue && Square(r - coarseStep) >= _bestDistSq)
+            int step = r <= 28 ? 1 : (r <= 72 ? 2 : (r <= 160 ? 4 : 8));
+
+            if (Target.HasValue && Square(Math.Max(0, r - step)) >= _bestDistSq)
                 break;
 
-            for (int d = -r; d <= r; d += coarseStep)
+            for (int d = -r; d <= r; d += step)
             {
-                Probe(d, -r, coarseStep);
+                Probe(d, -r, step);
                 if ((++probes & 31) == 0) yield return probes;
 
-                Probe(d, r, coarseStep);
+                Probe(d, r, step);
                 if ((++probes & 31) == 0) yield return probes;
             }
 
-            for (int d = -r + coarseStep; d <= r - coarseStep; d += coarseStep)
+            for (int d = -r + step; d <= r - step; d += step)
             {
-                Probe(-r, d, coarseStep);
+                Probe(-r, d, step);
                 if ((++probes & 31) == 0) yield return probes;
 
-                Probe(r, d, coarseStep);
+                Probe(r, d, step);
                 if ((++probes & 31) == 0) yield return probes;
             }
 
-            // Once we find a coarse hit, bound the remaining coarse rings tightly
             if (Target.HasValue)
             {
-                int bound = (int)Math.Ceiling(Math.Sqrt(_bestDistSq)) + coarseStep;
-                if (bound < maxCoarseRadius)
-                    maxCoarseRadius = bound;
+                int bound = (int)Math.Ceiling(Math.Sqrt(_bestDistSq)) + step;
+                if (bound < searchLimit)
+                    searchLimit = bound;
             }
+
+            r += step;
         }
 
-        if (!exact || !Target.HasValue)
+        // 3. Exact 1px refinement around any coarse hit (step > 1)
+        if (!exact || !Target.HasValue || _bestHitStep <= 1)
         {
             yield return probes;
             yield break;
         }
 
-        // 3. Exact 1px refinement around the coarse hit(s) + ring boundary
         var best = Target.Value;
-        int refineRadius = coarseStep;
+        int refineRadius = _bestHitStep + 2;
         int minX = Math.Max(_left, best.X - refineRadius);
         int maxX = Math.Min(_right, best.X + refineRadius);
         int minY = Math.Max(_bottom, best.Y - refineRadius);
@@ -129,31 +134,6 @@ internal sealed class PlacementSearch
             {
                 Probe(x - _x0, y - _y0, 1);
                 if ((++probes & 31) == 0) yield return probes;
-            }
-        }
-
-        // Also refine slightly closer along the ray toward origin in case a tight pocket exists
-        int approxR = (int)Math.Ceiling(Math.Sqrt(_bestDistSq));
-        if (approxR <= coarseStep * 3)
-        {
-            for (int r = 1; r < approxR; r++)
-            {
-                if (Square(r) >= _bestDistSq) break;
-
-                for (int d = -r; d <= r; d++)
-                {
-                    Probe(d, -r, 1);
-                    if ((++probes & 31) == 0) yield return probes;
-                    Probe(d, r, 1);
-                    if ((++probes & 31) == 0) yield return probes;
-                }
-                for (int d = -r + 1; d <= r - 1; d++)
-                {
-                    Probe(-r, d, 1);
-                    if ((++probes & 31) == 0) yield return probes;
-                    Probe(r, d, 1);
-                    if ((++probes & 31) == 0) yield return probes;
-                }
             }
         }
 
