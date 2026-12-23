@@ -659,7 +659,7 @@ public class SnapToPlaceMonkeyMod : BloonsTD6Mod
 
     private sealed class SnapRequest
     {
-        private const double FrameBudgetMs = 2.5;
+        private const double FrameBudgetMs = 4.0;
 
         public InGame Game { get; }
         public InputManager Input { get; }
@@ -702,10 +702,11 @@ public class SnapToPlaceMonkeyMod : BloonsTD6Mod
             int top = Math.Min(_screenH - 1, Mathf.FloorToInt(maxPt.y));
 
             _search = new PlacementSearch(
-                Mathf.RoundToInt(origin.x),
-                Mathf.RoundToInt(origin.y),
+                origin.x,
+                origin.y,
                 left, right, bottom, top,
-                IsValidScreenPoint
+                IsValidScreenPoint,
+                allowSubPixel: autoPlace
             );
             _iterator = _search.Run(exact).GetEnumerator();
         }
@@ -736,7 +737,7 @@ public class SnapToPlaceMonkeyMod : BloonsTD6Mod
             return (cursor - _origin).sqrMagnitude <= maxDistSq;
         }
 
-        private bool IsValidScreenPoint(int x, int y)
+        private bool IsValidScreenPoint(float x, float y)
         {
             Vector2 world = Game.GetWorldFromPointer(new Vector2(x, y));
             if (world == Vector2.zero)
